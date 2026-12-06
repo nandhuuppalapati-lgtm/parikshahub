@@ -1,0 +1,202 @@
+// Scoring service database: scanned answer sheets, versioned answer keys, scores and normalisation.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../../src/generated/scoring"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum SheetStatus {
+  RECEIVED // stored, not read yet
+  READ // read, waiting for an answer key for its shift
+  SCORED // scored with the latest key of its shift
+  NEEDS_REVIEW // a person must look at it (unreadable, unknown candidate, wrong shift, marked absent)
+  VOIDED // a person decided it must not count (e.g. the candidate really was absent)
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+}
+
+// Marked at the exam centre, possibly offline: records arrive late and out of order, so the latest
+// MARKING time (recordedAt, from the centre's device) wins, not the latest arrival.
+model Attendance {
+  applicationId String           @id @map("application_id")
+  shift         Int
+  status        AttendanceStatus
+  centreCode    String           @map("centre_code")
+  recordedAt    DateTime         @map("recorded_at")
+  receivedAt    DateTime         @default(now()) @map("received_at")
+
+  @@index([shift, status])
+  @@map("attendance")
+}
+
+// From application.confirmed.v1 (userId) and seat.allocated.v1 (shift)
+model ExamCandidate {
+  applicationId String  @id @map("application_id")
+  userId        String?   @unique @map("user_id")
+  dob           DateTime? @db.Date // merit tie-break: older first
+  shift         Int?
+
+  @@map("exam_candidates")
+}
+
+model UploadBatch {
+  id        String   @id // the hub's batch id
+  hubId     String   @map("hub_id")
+  expected  Int
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("upload_batches")
+}
+
+model Sheet {
+  id            String      @id // barcode printed on the sheet: the same sheet uploaded twice is one row
+  batchId       String      @map("batch_id")
+  imageKey      String      @map("image_key")
+  contentHash   String      @map("content_hash")
+  status        SheetStatus @default(RECEIVED)
+  reviewReason  String?     @map("review_reason")
+  applicationId String?     @map("application_id")
+  shift         Int?
+  responses     Json? // answers as read from the image (null = blank), kept for re-scoring
+  receivedAt    DateTime    @default(now()) @map("received_at")
+
+  @@index([batchId])
+  @@index([shift, status, id])
+  @@index([status])
+  @@map("sheets")
+}
+
+// Answer keys are data, not code: every revision is a new row.
+model AnswerKey {
+  id        String   @id @default(uuid())
+  shift     Int
+  version   Int
+  answers   Json // per question: list of accepted options, e.g. [["B"], ["A","C"], ...]
+  dropped   Int[] // question numbers (1-based) dropped: everyone gets the mark
+  note      String
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([shift, version])
+  @@map("answer_keys")
+}
+
+// One score per sheet per key: scoring the same sheet with the same key twice is impossible.
+model Score {
+  sheetId       String   @map("sheet_id")
+  keyId         String   @map("key_id")
+  applicationId String   @map("application_id")
+  shift         Int
+  rawQuarters   Int      @map("raw_quarters") // raw marks x 4, kept as an integer (+1 = 4, -0.25 = -1)
+  correct       Int
+  wrong         Int
+  blank         Int
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@id([sheetId, keyId])
+  @@index([keyId])
+  @@map("scores")
+}
+
+// Re-scoring after a key revision: progress is checkpointed, so a crash resumes instead of restarting.
+model RescoreRun {
+  keyId      String    @id @map("key_id")
+  shift      Int
+  cursor     String    @default("") // last sheet id processed
+  done       Int       @default(0)
+  finishedAt DateTime? @map("finished_at")
+
+  @@map("rescore_runs")
+}
+
+model NormalisationRun {
+  id        String   @id @default(uuid())
+  version   Int      @unique
+  keyIds    String[] @map("key_ids") // the exact keys these numbers came from
+  stats     Json // per shift mean/sd, overall mean/sd
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("normalisation_runs")
+}
+
+model NormalisedScore {
+  runId         String  @map("run_id")
+  applicationId String  @map("application_id")
+  sheetId       String  @map("sheet_id")
+  keyId         String  @map("key_id")
+  shift         Int
+  raw           Decimal @db.Decimal(7, 2)
+  normalised    Decimal @db.Decimal(7, 2)
+  wrong         Int // first tie-breaker for merit
+  rank          Int // merit: normalised desc, wrong asc, date of birth asc (older first), application id
+
+  @@id([runId, applicationId])
+  @@index([runId, rank])
+  @@map("normalised_scores")
+}
+
+enum ObjectionStatus {
+  AWAITING_PAYMENT
+  PAID
+  UPHELD // fee refunded
+  REJECTED
+}
+
+// A candidate's objection to one question of their shift's provisional key (Rs 100 each).
+model Objection {
+  id            String          @id @default(uuid())
+  applicationId String          @map("application_id")
+  userId        String          @map("user_id")
+  shift         Int
+  question      Int
+  claimedAnswer String?         @map("claimed_answer")
+  reason        String
+  status        ObjectionStatus @default(AWAITING_PAYMENT)
+  createdAt     DateTime        @default(now()) @map("created_at")
+  decidedAt     DateTime?       @map("decided_at")
+
+  @@unique([applicationId, shift, question]) // one objection per candidate per question
+  @@index([shift, question, status])
+  @@map("objections")
+}
+
+// The subject experts' decision on a question: final, one per question.
+model ObjectionDecision {
+  shift     Int
+  question  Int
+  outcome   String // UPHELD | REJECTED
+  note      String
+  decidedAt DateTime @default(now()) @map("decided_at")
+
+  @@id([shift, question])
+  @@map("objection_decisions")
+}
+
+model Outbox {
+  id        String    @id
+  seq       BigInt    @unique @default(autoincrement())
+  type      String
+  payload   Json
+  traceId   String    @map("trace_id")
+  createdAt DateTime  @default(now()) @map("created_at")
+  sentAt    DateTime? @map("sent_at")
+
+  @@index([sentAt, seq])
+  @@map("outbox")
+}
+
+model ProcessedMessage {
+  messageId   String   @map("message_id")
+  consumer    String
+  processedAt DateTime @default(now()) @map("processed_at")
+
+  @@id([messageId, consumer])
+  @@map("processed_messages")
+}
