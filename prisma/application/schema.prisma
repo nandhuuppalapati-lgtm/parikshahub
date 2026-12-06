@@ -1,0 +1,103 @@
+// Application service database: accounts, OTPs and the candidates' application forms.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../../src/generated/application"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  candidate
+  admin
+  department
+  hub
+  centre // exam centre staff: attendance on exam day
+}
+
+enum OtpPurpose {
+  REGISTER
+  LOGIN
+  CHANGE_PHONE
+}
+
+enum ApplicationStatus {
+  DRAFT // being filled in
+  SUBMITTED // form locked, fee not paid yet
+  CONFIRMED // fee paid (or waived): goes to seat allocation
+}
+
+model User {
+  id           String       @id @default(uuid())
+  role         Role
+  phone        String?      @unique // candidates log in with phone + OTP
+  email        String?      @unique
+  username     String?      @unique // staff (admin, hub, department) log in with a password
+  passwordHash String?      @map("password_hash")
+  tokenVersion Int          @default(0) @map("token_version") // bumped on phone change: old tokens stop working
+  createdAt    DateTime     @default(now()) @map("created_at")
+  application  Application?
+
+  @@map("users")
+}
+
+model OtpChallenge {
+  id          String     @id @default(uuid())
+  purpose     OtpPurpose
+  destination String // phone number or email
+  codeHash    String     @map("code_hash") // never the code itself
+  attempts    Int        @default(0)
+  createdAt   DateTime   @map("created_at")
+  expiresAt   DateTime   @map("expires_at")
+  consumedAt  DateTime?  @map("consumed_at")
+
+  @@index([destination, purpose, createdAt])
+  @@map("otp_challenges")
+}
+
+model Application {
+  id                 String            @id @default(uuid())
+  userId             String            @unique @map("user_id") // one application per candidate
+  user               User              @relation(fields: [userId], references: [id])
+  name               String?
+  dob                DateTime?         @db.Date
+  districts          Int[] // 3 preferences, in order
+  needsAccessibility Boolean           @default(false) @map("needs_accessibility")
+  needsScribe        Boolean           @default(false) @map("needs_scribe")
+  feeWaiver          Boolean           @default(false) @map("fee_waiver")
+  photoKey           String?           @map("photo_key")
+  photoVersion       Int               @default(0) @map("photo_version")
+  status             ApplicationStatus @default(DRAFT)
+  submittedAt        DateTime?         @map("submitted_at") // "application time" used by allocation
+  confirmedAt        DateTime?         @map("confirmed_at")
+  createdAt          DateTime          @default(now()) @map("created_at")
+  updatedAt          DateTime          @updatedAt @map("updated_at")
+
+  @@index([status, submittedAt])
+  @@map("applications")
+}
+
+model Outbox {
+  id        String    @id
+  seq       BigInt    @unique @default(autoincrement())
+  type      String
+  payload   Json
+  traceId   String    @map("trace_id")
+  createdAt DateTime  @default(now()) @map("created_at")
+  sentAt    DateTime? @map("sent_at")
+
+  @@index([sentAt, seq])
+  @@map("outbox")
+}
+
+model ProcessedMessage {
+  messageId   String   @map("message_id")
+  consumer    String
+  processedAt DateTime @default(now()) @map("processed_at")
+
+  @@id([messageId, consumer])
+  @@map("processed_messages")
+}
