@@ -14,7 +14,7 @@ workers, broken uploads, duplicate batches, corrupt images and revised answer ke
 ## Run it (Docker only)
 
 ```bash
-git clone https://github.com/manikantavarikuppala-job/parikshahub.git
+git clone https://github.com/nandhuuppalapati-lgtm/parikshahub.git
 cd parikshahub
 docker compose up --build -d --wait      # first build takes a few minutes
 ```
@@ -149,7 +149,7 @@ docs/                 solution, events, OpenAPI, operations
 
 ```bash
 # On a fresh Ubuntu / Oracle Linux VM (4 vCPU, 8+ GB RAM), ports 80 and 4100 open:
-curl -fsSL https://raw.githubusercontent.com/manikantavarikuppala-job/parikshahub/main/deploy/setup-vm.sh | bash
+curl -fsSL https://raw.githubusercontent.com/nandhuuppalapati-lgtm/parikshahub/main/deploy/setup-vm.sh | bash
 ```
 
 The script installs Docker, clones the repo, writes `.env` with the server's address and fresh random

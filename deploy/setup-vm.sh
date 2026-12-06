@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # One-time setup of the public demo on a fresh Ubuntu (22.04/24.04) or Oracle Linux VM.
-#   curl -fsSL https://raw.githubusercontent.com/manikantavarikuppala-job/parikshahub/main/deploy/setup-vm.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/nandhuuppalapati-lgtm/parikshahub/main/deploy/setup-vm.sh | bash
 # Then open http://<server ip>/ . Re-running it updates the code and restarts.
 set -euo pipefail
 
-REPO=https://github.com/manikantavarikuppala-job/parikshahub.git
+REPO=https://github.com/nandhuuppalapati-lgtm/parikshahub.git
 DIR="$HOME/parikshahub"
 
 # Oracle Cloud's Ubuntu images ship an iptables policy that only allows SSH: open the portal (80)
