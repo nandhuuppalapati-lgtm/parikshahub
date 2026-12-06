@@ -1,0 +1,519 @@
+openapi: 3.1.0
+info:
+  title: ParikshaHub public API
+  version: 1.0.0
+  description: |
+    Everything is reached through the API gateway. Routes marked `security: []` are public (rate limited
+    per IP); all others need `Authorization: Bearer <token>` from a login and the listed role.
+    Errors always look like `{ "error": { "code", "message", "details"?, "traceId" } }`.
+    Every response carries `x-trace-id`; `x-ratelimit-remaining` and, on 429, `retry-after`.
+servers:
+  - url: http://localhost:8080/api
+security:
+  - bearer: []
+
+components:
+  securitySchemes:
+    bearer: { type: http, scheme: bearer, bearerFormat: JWT }
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string, example: CONFLICT }
+            message: { type: string }
+            details: {}
+            traceId: { type: string }
+    Token:
+      type: object
+      properties:
+        token: { type: string }
+        user: { type: object, properties: { userId: { type: string }, role: { type: string, enum: [candidate, admin, department, hub] } } }
+        expiresInSec: { type: integer }
+    Phone: { type: string, pattern: '^[6-9][0-9]{9}$' }
+    Otp: { type: string, pattern: '^[0-9]{6}$' }
+    Application:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: [string, 'null'] }
+        dob: { type: [string, 'null'], format: date }
+        districts: { type: array, items: { type: integer, minimum: 1, maximum: 30 } }
+        needsAccessibility: { type: boolean }
+        needsScribe: { type: boolean }
+        feeWaiver: { type: boolean }
+        photoVersion: { type: integer }
+        status: { type: string, enum: [DRAFT, SUBMITTED, CONFIRMED] }
+        submittedAt: { type: [string, 'null'], format: date-time }
+    Order:
+      type: object
+      properties:
+        orderId: { type: string, format: uuid }
+        status: { type: string, enum: [CREATED, PAID, FAILED, REFUND_PENDING, REFUNDED, AMOUNT_MISMATCH] }
+        amountPaise: { type: integer, example: 50000 }
+        checkoutUrl: { type: [string, 'null'] }
+    AllocationRun:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        mode: { type: string, enum: [commit, verify] }
+        status: { type: string, enum: [QUEUED, RUNNING, DONE, FAILED] }
+        allocated: { type: [integer, 'null'] }
+        unallocated: { type: [integer, 'null'] }
+        inputHash: { type: [string, 'null'] }
+        resultHash: { type: [string, 'null'] }
+        matches: { type: [boolean, 'null'], description: verify mode only }
+        error: { type: [string, 'null'] }
+    Result:
+      type: object
+      properties:
+        applicationId: { type: string }
+        revision: { type: integer }
+        rank: { type: integer }
+        normalised: { type: number }
+        raw: { type: number }
+        shift: { type: integer }
+        history:
+          type: array
+          items: { type: object, properties: { revision: { type: integer }, publishedAt: { type: string, format: date-time }, reason: { type: string }, rank: { type: integer }, normalised: { type: number } } }
+  responses:
+    Error:
+      description: Error
+      content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+paths:
+  # ---------------- auth (public) ----------------
+  /auth/register/start:
+    post:
+      summary: Send registration OTPs to a phone and an email
+      security: []
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [phone, email], properties: { phone: { $ref: '#/components/schemas/Phone' }, email: { type: string, format: email } } } } }
+      responses:
+        '202': { description: Codes sent }
+        '409': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+  /auth/register/verify:
+    post:
+      summary: Verify both OTPs and create the candidate account (returns a token)
+      security: []
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [phone, email, phoneOtp, emailOtp], properties: { phone: { $ref: '#/components/schemas/Phone' }, email: { type: string }, phoneOtp: { $ref: '#/components/schemas/Otp' }, emailOtp: { $ref: '#/components/schemas/Otp' } } } } }
+      responses:
+        '200': { description: Logged in, content: { application/json: { schema: { $ref: '#/components/schemas/Token' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+  /auth/login/start:
+    post:
+      summary: Send a login OTP (answers the same whether or not the phone is registered)
+      security: []
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [phone], properties: { phone: { $ref: '#/components/schemas/Phone' } } } } }
+      responses:
+        '202': { description: Sent if registered }
+  /auth/login/verify:
+    post:
+      summary: Candidate login with phone OTP
+      security: []
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [phone, otp], properties: { phone: { $ref: '#/components/schemas/Phone' }, otp: { $ref: '#/components/schemas/Otp' } } } } }
+      responses:
+        '200': { description: Logged in, content: { application/json: { schema: { $ref: '#/components/schemas/Token' } } } }
+  /auth/staff/login:
+    post:
+      summary: Staff login (admin, hub, department)
+      security: []
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [username, password], properties: { username: { type: string }, password: { type: string } } } } }
+      responses:
+        '200': { description: Logged in, content: { application/json: { schema: { $ref: '#/components/schemas/Token' } } } }
+        '401': { $ref: '#/components/responses/Error' }
+
+  # ---------------- candidate ----------------
+  /applications/me:
+    get:
+      summary: My application (candidate)
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/Application' } } } }
+    put:
+      summary: Edit my draft (only while DRAFT and the window is open; unknown fields are rejected)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string }
+                dob: { type: string, format: date }
+                districts: { type: array, minItems: 3, maxItems: 3, items: { type: integer, minimum: 1, maximum: 30 } }
+                needsAccessibility: { type: boolean }
+                needsScribe: { type: boolean }
+                feeWaiver: { type: boolean }
+      responses:
+        '200': { description: Updated, content: { application/json: { schema: { $ref: '#/components/schemas/Application' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+  /applications/me/photo:
+    put:
+      summary: Upload my photo (JPEG/PNG, max 500 KB). After confirmation it reissues the admit card.
+      requestBody:
+        content:
+          image/jpeg: { schema: { type: string, format: binary } }
+          image/png: { schema: { type: string, format: binary } }
+      responses:
+        '200': { description: Stored, content: { application/json: { schema: { $ref: '#/components/schemas/Application' } } } }
+  /applications/me/submit:
+    post:
+      summary: Lock the form (fee waiver confirms immediately)
+      responses:
+        '200': { description: Submitted, content: { application/json: { schema: { $ref: '#/components/schemas/Application' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+  /applications/me/pay:
+    post:
+      summary: Start or resume the fee payment (idempotent; the amount is decided by the server)
+      responses:
+        '201': { description: Order, content: { application/json: { schema: { $ref: '#/components/schemas/Order' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /applications/me/phone/start:
+    post:
+      summary: Send an OTP to a new phone number
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [newPhone], properties: { newPhone: { $ref: '#/components/schemas/Phone' } } } } }
+      responses:
+        '202': { description: Sent }
+  /applications/me/phone/verify:
+    post:
+      summary: Change the phone; alerts the old phone and email; every existing token stops working
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [newPhone, otp], properties: { newPhone: { $ref: '#/components/schemas/Phone' }, otp: { $ref: '#/components/schemas/Otp' } } } } }
+      responses:
+        '200': { description: Changed }
+  /admit-cards/me:
+    get:
+      summary: Where is my admit card (NOT_CONFIRMED, NOT_ALLOCATED, QUEUED, READY)
+      responses:
+        '200':
+          description: Status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string }
+                  version: { type: integer }
+                  centre: { type: string }
+                  shift: { type: integer }
+                  seatNo: { type: integer }
+                  download: { type: [string, 'null'] }
+  /admit-cards/me/pdf:
+    get:
+      summary: Download my current admit card
+      responses:
+        '200': { description: PDF, content: { application/pdf: { schema: { type: string, format: binary } } } }
+        '409': { $ref: '#/components/responses/Error' }
+  /scores/me:
+    get:
+      summary: My marks and why they changed (only after the publication minute)
+      responses:
+        '200': { description: Explanation (same shape as /scores/candidates/{applicationId}) }
+        '403': { $ref: '#/components/responses/Error' }
+
+  /results/me:
+    get:
+      summary: My published result with every earlier revision and its reason (candidate)
+      responses:
+        '200': { description: Result, content: { application/json: { schema: { $ref: '#/components/schemas/Result' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+
+  # ---------------- public ----------------
+  /results/lookup:
+    get:
+      summary: Result lookup by application id and date of birth (public, from the read model)
+      security: []
+      parameters:
+        - { name: applicationId, in: query, required: true, schema: { type: string } }
+        - { name: dob, in: query, required: true, schema: { type: string, format: date } }
+      responses:
+        '200': { description: Result, content: { application/json: { schema: { $ref: '#/components/schemas/Result' } } } }
+        '403': { description: Not published yet (embargo) }
+        '404': { description: No result for these details (also for a wrong date of birth) }
+  /verify/{token}:
+    get:
+      summary: Verify an admit card QR code (anyone)
+      security: []
+      parameters: [{ name: token, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200':
+          description: Result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  valid: { type: boolean }
+                  status: { type: string, enum: [READY, QUEUED, REVOKED, UNKNOWN] }
+                  version: { type: integer }
+                  name: { type: string }
+                  centre: { type: string }
+                  shift: { type: integer }
+                  seatNo: { type: integer }
+  /payments/webhooks/{provider}:
+    post:
+      summary: Payment provider callback (signed, see docs/events.md)
+      security: []
+      parameters:
+        - { name: provider, in: path, required: true, schema: { type: string, enum: [simulator] } }
+        - { name: x-sim-signature, in: header, required: true, schema: { type: string }, description: hex HMAC-SHA256 of the raw body }
+      requestBody:
+        content: { application/json: { schema: { type: object, properties: { eventId: { type: string }, orderId: { type: string }, paymentId: { type: string }, status: { type: string, enum: [captured, failed] }, amountPaise: { type: integer } } } } }
+      responses:
+        '200': { description: Accepted (duplicates included) }
+        '401': { $ref: '#/components/responses/Error' }
+
+  # ---------------- admin ----------------
+  /applications:
+    get:
+      summary: List applications (admin), keyset pagination
+      parameters:
+        - { name: status, in: query, schema: { type: string, enum: [DRAFT, SUBMITTED, CONFIRMED] } }
+        - { name: cursor, in: query, schema: { type: string, format: uuid } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        '200': { description: Page, content: { application/json: { schema: { type: object, properties: { items: { type: array, items: { $ref: '#/components/schemas/Application' } }, nextCursor: { type: [string, 'null'] } } } } } }
+  /allocation/demand:
+    get:
+      summary: Demand vs capacity, per district, and any shortfall (admin)
+      responses:
+        '200': { description: Report }
+  /allocation/runs:
+    post:
+      summary: Start an allocation run (admin). commit once; verify recomputes and compares.
+      requestBody:
+        content: { application/json: { schema: { type: object, properties: { mode: { type: string, enum: [commit, verify], default: commit }, allowShortfall: { type: boolean, default: false } } } } }
+      responses:
+        '202': { description: Queued, content: { application/json: { schema: { $ref: '#/components/schemas/AllocationRun' } } } }
+        '409': { $ref: '#/components/responses/Error' }
+  /allocation/runs/{id}:
+    get:
+      summary: Run status (admin)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Run, content: { application/json: { schema: { $ref: '#/components/schemas/AllocationRun' } } } }
+  /allocation/seats/{applicationId}:
+    get:
+      summary: A candidate's seat (admin)
+      parameters: [{ name: applicationId, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: Seat }
+        '404': { $ref: '#/components/responses/Error' }
+  /allocation/centres/{centreId}/cancel:
+    post:
+      summary: Cancel a centre (admin). Moves only its candidates; their admit cards are reissued.
+      parameters: [{ name: centreId, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200':
+          description: Result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  displaced: { type: integer }
+                  moved: { type: integer }
+                  unplaced: { type: integer }
+                  byKind: { type: object, additionalProperties: { type: integer } }
+        '409': { $ref: '#/components/responses/Error' }
+  /admit-cards/stats:
+    get:
+      summary: Cards by status, seats, duplicate check (admin)
+      responses:
+        '200': { description: Stats }
+  /keys:
+    post:
+      summary: Publish a new answer key version for a shift (admin); starts re-scoring
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [shift, answers, note]
+              properties:
+                shift: { type: integer, minimum: 1, maximum: 3 }
+                answers: { type: array, minItems: 150, maxItems: 150, items: { type: array, minItems: 1, items: { type: string, enum: [A, B, C, D] } } }
+                dropped: { type: array, items: { type: integer, minimum: 1, maximum: 150 } }
+                note: { type: string }
+      responses:
+        '201': { description: Published, content: { application/json: { schema: { type: object, properties: { keyId: { type: string }, shift: { type: integer }, version: { type: integer } } } } } }
+  /scores/review:
+    get:
+      summary: Sheets waiting for a person (admin)
+      parameters: [{ name: limit, in: query, schema: { type: integer, default: 100 } }]
+      responses:
+        '200': { description: Queue }
+  /scores/review/{sheetId}:
+    post:
+      summary: Key in the marks of a sheet the machine could not read (admin)
+      parameters: [{ name: sheetId, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [applicationId, shift, responses], properties: { applicationId: { type: string }, shift: { type: integer }, responses: { type: array, minItems: 150, maxItems: 150, items: { type: [string, 'null'], enum: [A, B, C, D, null] } } } } } }
+      responses:
+        '200': { description: Resolved }
+  /scores/merit/{version}/rebuild:
+    post:
+      summary: Rebuild a normalisation version's merit list from history (admin). Compares by hash, or restores it if deleted.
+      parameters: [{ name: version, in: path, required: true, schema: { type: integer } }]
+      responses:
+        '200': { description: '{ version, rows, rebuiltHash, storedHash, matches, restored }' }
+  /scores/normalise:
+    post:
+      summary: Normalise now if safe (admin). Answers WAITING with the reason otherwise.
+      responses:
+        '200': { description: 'DONE / UNCHANGED / WAITING' }
+  /objections:
+    post:
+      summary: Object to a question of my shift's provisional key (candidate). Rs 100; idempotent per question.
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [shift, question, reason], properties: { shift: { type: integer }, question: { type: integer, minimum: 1, maximum: 150 }, claimedAnswer: { type: string, enum: [A, B, C, D] }, reason: { type: string } } } } }
+      responses:
+        '201': { description: Filed, content: { application/json: { schema: { type: object, properties: { objectionId: { type: string }, status: { type: string }, order: { $ref: '#/components/schemas/Order' } } } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /objections/me:
+    get:
+      summary: My objections and their status (candidate)
+      responses:
+        '200': { description: List }
+  /objections/decisions:
+    post:
+      summary: Decide a question (admin, subject experts). Final; upheld objections are refunded exactly once.
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [shift, question, outcome, note], properties: { shift: { type: integer }, question: { type: integer }, outcome: { type: string, enum: [UPHELD, REJECTED] }, note: { type: string } } } } }
+      responses:
+        '200': { description: 'Applied: { shift, question, outcome, affected }' }
+        '409': { $ref: '#/components/responses/Error' }
+  /objections/stats:
+    get:
+      summary: Objections by status (admin)
+      responses:
+        '200': { description: Counts }
+  /notifications/campaigns:
+    post:
+      summary: Notify every confirmed candidate (admin). One campaign per topic.
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [topic, text], properties: { topic: { type: string, pattern: '^[A-Z0-9_]{3,60}$' }, text: { type: string } } } } }
+      responses:
+        '201': { description: 'Queued: { id, topic, total }' }
+        '409': { $ref: '#/components/responses/Error' }
+  /notifications/campaigns/{topic}:
+    get:
+      summary: Delivery progress per channel and status, candidates reached (admin)
+      parameters: [{ name: topic, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: Stats }
+  /notifications/webhooks/{channel}:
+    post:
+      summary: Vendor delivery receipt (signed; see docs/events.md)
+      security: []
+      parameters: [{ name: channel, in: path, required: true, schema: { type: string, enum: [sms, whatsapp] } }]
+      responses:
+        '200': { description: Recorded (repeats included) }
+        '404': { description: Message id not known yet; the vendor retries }
+  /results/publications:
+    post:
+      summary: Schedule a prepared revision to go live at publishAt (admin). Corrections need a reason.
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [revision, publishAt], properties: { revision: { type: integer }, publishAt: { type: string, format: date-time }, reason: { type: string } } } } }
+      responses:
+        '201': { description: Scheduled }
+        '409': { $ref: '#/components/responses/Error' }
+  /results/status:
+    get:
+      summary: Prepared revisions, publication schedule, live revision (admin)
+      responses:
+        '200': { description: Status }
+  /scores/status:
+    get:
+      summary: Sheets by status, running re-scores, latest normalisation (admin)
+      responses:
+        '200': { description: Status }
+  /scores/candidates/{applicationId}:
+    get:
+      summary: A candidate's marks history, normalised mark and per-question changes (admin)
+      parameters: [{ name: applicationId, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: Explanation }
+
+  /keys/{shift}:
+    get:
+      summary: Current (latest) answer key of a shift (admin)
+      parameters: [{ name: shift, in: path, required: true, schema: { type: integer } }]
+      responses:
+        '200': { description: 'Key: { id, shift, version, answers, dropped, note } or null' }
+  /scores/review/{sheetId}:
+    get:
+      summary: A sheet waiting for review, with its decoded scan if readable (admin)
+      parameters: [{ name: sheetId, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: '{ sheetId, status, reason, applicationId, shift, scan }' }
+  /objections/questions:
+    get:
+      summary: Objections per question with paid counts and the decision, if any (admin)
+      responses:
+        '200': { description: List }
+
+  # ---------------- exam centres ----------------
+  /attendance/batch:
+    post:
+      summary: Sync attendance marks (centre). Late and out-of-order is fine; per candidate the latest marking time wins.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [centreCode, marks]
+              properties:
+                centreCode: { type: string }
+                marks:
+                  type: array
+                  items: { type: object, required: [applicationId, shift, status, recordedAt], properties: { applicationId: { type: string }, shift: { type: integer }, status: { type: string, enum: [PRESENT, ABSENT] }, recordedAt: { type: string, format: date-time } } }
+      responses:
+        '200': { description: '{ received, changed, sheetsFlagged, sheetsReleased }' }
+  /attendance:
+    get:
+      summary: Marks of a shift (centre, admin)
+      parameters: [{ name: shift, in: query, required: true, schema: { type: integer } }]
+      responses:
+        '200': { description: List }
+
+  # ---------------- scanning hubs ----------------
+  /scanning/batches:
+    get:
+      summary: Batches with received counts, newest first (hub)
+      responses:
+        '200': { description: '[{ batchId, hubId, expected, received, createdAt }]' }
+    post:
+      summary: Open a batch (hub; idempotent)
+      requestBody:
+        content: { application/json: { schema: { type: object, required: [batchId, expected], properties: { batchId: { type: string }, expected: { type: integer } } } } }
+      responses:
+        '201': { description: Batch status }
+  /scanning/batches/{batchId}:
+    get:
+      summary: Which sheets of the batch already arrived (resume from here)
+      parameters: [{ name: batchId, in: path, required: true, schema: { type: string } }]
+      responses:
+        '200': { description: Status, content: { application/json: { schema: { type: object, properties: { expected: { type: integer }, receivedCount: { type: integer }, received: { type: array, items: { type: string } } } } } } }
+  /scanning/batches/{batchId}/sheets/{sheetId}:
+    put:
+      summary: Upload one sheet image (hub). Same image again = DUPLICATE_IGNORED; different image, same barcode = 409.
+      parameters:
+        - { name: batchId, in: path, required: true, schema: { type: string } }
+        - { name: sheetId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content: { application/octet-stream: { schema: { type: string, format: binary } } }
+      responses:
+        '201': { description: STORED }
+        '200': { description: DUPLICATE_IGNORED }
+        '409': { $ref: '#/components/responses/Error' }

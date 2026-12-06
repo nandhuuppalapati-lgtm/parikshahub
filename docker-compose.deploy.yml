@@ -1,0 +1,19 @@
+# Public demo on one server, on top of docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.deploy.yml up -d --build
+# Differences from local:
+#  - databases, broker, cache and object store are NOT reachable from the internet (no published ports)
+#  - the portal and API answer on port 80; the payment checkout simulator on 4100 (people open it)
+#  - public URLs and secrets come from .env (see deploy/setup-vm.sh)
+services:
+  gateway:
+    ports: !override ["80:3000"]
+  payment-sim:
+    ports: !override ["4100:3000"]
+  postgres:
+    ports: !reset []
+  rabbitmq:
+    ports: !reset []
+  redis:
+    ports: !reset []
+  objectstore:
+    ports: !reset []
