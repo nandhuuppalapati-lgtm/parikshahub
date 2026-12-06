@@ -1,0 +1,107 @@
+// Allocation service database: its own copy of confirmed candidates, the exam centres and seats.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../../src/generated/allocation"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum RunStatus {
+  QUEUED
+  RUNNING
+  DONE
+  FAILED
+}
+
+// Filled from application.confirmed.v1 events (this service never reads the application database).
+model Candidate {
+  applicationId      String   @id @map("application_id")
+  districts          Int[]
+  needsAccessibility Boolean  @map("needs_accessibility")
+  needsScribe        Boolean  @map("needs_scribe")
+  submittedAt        DateTime @map("submitted_at") // "application time"
+  receivedAt         DateTime @default(now()) @map("received_at")
+
+  @@map("candidates")
+}
+
+model Centre {
+  id               String  @id
+  code             String  @unique // centres are always processed in code order (determinism)
+  district         Int
+  name             String
+  seatsPerShift    Int     @map("seats_per_shift")
+  groundFloorSeats Int     @map("ground_floor_seats") // per shift, part of seatsPerShift
+  cancelled        Boolean @default(false)
+
+  @@index([district, code])
+  @@map("centres")
+}
+
+model AllocationRun {
+  id             String    @id @default(uuid())
+  mode           String // "commit" writes seats; "verify" recomputes and compares, writes nothing
+  allowShortfall Boolean   @default(false) @map("allow_shortfall")
+  matches        Boolean? // verify mode: did the recomputed result equal the committed one?
+  status         RunStatus @default(QUEUED)
+  candidates  Int?
+  allocated   Int?
+  unallocated Int?
+  inputHash   String?   @map("input_hash") // what went in
+  resultHash  String?   @map("result_hash") // what came out: equal inputs must give equal results
+  error       String?
+  createdAt   DateTime  @default(now()) @map("created_at")
+  finishedAt  DateTime? @map("finished_at")
+
+  @@map("allocation_runs")
+}
+
+model SeatAllocation {
+  applicationId String   @id @map("application_id") // exactly one seat per candidate
+  centreId      String   @map("centre_id")
+  shift         Int
+  seatNo        Int      @map("seat_no")
+  scribeSeatNo  Int?     @map("scribe_seat_no")
+  groundFloor   Boolean  @map("ground_floor")
+  runId         String   @map("run_id")
+  createdAt     DateTime @default(now()) @map("created_at")
+
+  @@unique([centreId, shift, seatNo])
+  @@index([centreId, shift])
+  @@map("seat_allocations")
+}
+
+// Candidates the run could not seat, with the reason (e.g. no accessible seat left anywhere).
+model Unallocated {
+  applicationId String @id @map("application_id")
+  reason        String
+  runId         String @map("run_id")
+
+  @@map("unallocated")
+}
+
+model Outbox {
+  id        String    @id
+  seq       BigInt    @unique @default(autoincrement())
+  type      String
+  payload   Json
+  traceId   String    @map("trace_id")
+  createdAt DateTime  @default(now()) @map("created_at")
+  sentAt    DateTime? @map("sent_at")
+
+  @@index([sentAt, seq])
+  @@map("outbox")
+}
+
+model ProcessedMessage {
+  messageId   String   @map("message_id")
+  consumer    String
+  processedAt DateTime @default(now()) @map("processed_at")
+
+  @@id([messageId, consumer])
+  @@map("processed_messages")
+}
