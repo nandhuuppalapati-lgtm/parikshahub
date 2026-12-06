@@ -1,0 +1,101 @@
+// Notification service database: who to reach, and every message per channel.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../../src/generated/notification"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Channel {
+  SMS
+  WHATSAPP
+}
+
+enum MessageStatus {
+  QUEUED
+  SENDING // claimed by a worker; reclaimed if the worker dies
+  SENT // vendor accepted it; waiting for a delivery receipt
+  DELIVERED
+  FAILED // the vendor kept refusing it
+}
+
+// From application.confirmed.v1
+model Contact {
+  applicationId String @id @map("application_id")
+  phone         String
+
+  @@map("contacts")
+}
+
+model Campaign {
+  id        String   @id @default(uuid())
+  topic     String   @unique // e.g. RESULT_REV_1: one campaign per topic, ever
+  text      String
+  total     Int
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("campaigns")
+}
+
+model Message {
+  id              String        @id @default(uuid()) // also our idempotency key at the vendor
+  campaignId      String        @map("campaign_id")
+  topic           String
+  applicationId   String        @map("application_id")
+  channel         Channel
+  phone           String
+  status          MessageStatus @default(QUEUED)
+  vendorMessageId String?       @unique @map("vendor_message_id")
+  attempts        Int           @default(0)
+  createdAt       DateTime      @default(now()) @map("created_at")
+  claimedAt       DateTime?     @map("claimed_at")
+  sentAt          DateTime?     @map("sent_at")
+  deliveredAt     DateTime?     @map("delivered_at")
+
+  @@unique([applicationId, topic, channel]) // never the same notification twice on one channel
+  @@index([channel, status, createdAt])
+  @@index([channel, status, sentAt])
+  @@map("messages")
+}
+
+// The ~40 recruiting departments and where to tell them about their selected candidates.
+model Department {
+  code       String @id // e.g. DEPT03; also the order in which posts are filled
+  name       String
+  posts      Int // how many candidates this department selects
+  webhookUrl String @map("webhook_url")
+  secret     String // shared HMAC secret for signing deliveries
+
+  @@map("departments")
+}
+
+// One delivery per department per published revision, retried with back-off until the department
+// answers (for days if needed). The id is sent along so the department can drop duplicates.
+model DepartmentDelivery {
+  id             String    @id @default(uuid())
+  departmentCode String    @map("department_code")
+  revision       Int
+  payload        Json
+  attempts       Int       @default(0)
+  nextAttemptAt  DateTime  @map("next_attempt_at") // not before the publication minute
+  deliveredAt    DateTime? @map("delivered_at")
+  lastError      String?   @map("last_error")
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  @@unique([departmentCode, revision])
+  @@index([deliveredAt, nextAttemptAt])
+  @@map("department_deliveries")
+}
+
+model ProcessedMessage {
+  messageId   String   @map("message_id")
+  consumer    String
+  processedAt DateTime @default(now()) @map("processed_at")
+
+  @@id([messageId, consumer])
+  @@map("processed_messages")
+}
