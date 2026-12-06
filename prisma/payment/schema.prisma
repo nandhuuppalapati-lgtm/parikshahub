@@ -1,0 +1,87 @@
+// Payment service database. Generic: any purpose (application fee, objection fee), any provider.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../../src/generated/payment"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum OrderStatus {
+  CREATED
+  PAID
+  FAILED
+  REFUND_PENDING // captured, but this purpose/reference was already paid by another order
+  REFUNDED
+  AMOUNT_MISMATCH // provider captured a different amount than we asked: needs a human
+}
+
+model PaymentOrder {
+  id                String      @id @default(uuid())
+  purpose           String // APPLICATION_FEE | OBJECTION_FEE
+  referenceId       String      @map("reference_id") // applicationId / objectionId
+  payerId           String      @map("payer_id")
+  amountPaise       Int         @map("amount_paise") // integer paise, never floats
+  status            OrderStatus @default(CREATED)
+  provider          String
+  providerOrderId   String?     @unique @map("provider_order_id")
+  providerPaymentId String?     @unique @map("provider_payment_id")
+  createdAt         DateTime    @default(now()) @map("created_at")
+  updatedAt         DateTime    @updatedAt @map("updated_at")
+  refund            Refund?
+
+  // Partial unique indexes (one PAID and one CREATED order per purpose+reference) are added
+  // in the migration SQL, because Prisma's schema language can't express WHERE clauses.
+  @@index([status, createdAt])
+  @@index([purpose, referenceId])
+  @@map("payment_orders")
+}
+
+// Every webhook we accepted. The provider's event id is the primary key, so a duplicate callback
+// fails to insert and is skipped.
+model ProviderEvent {
+  eventId    String   @id @map("event_id")
+  orderId    String   @map("order_id")
+  status     String
+  receivedAt DateTime @default(now()) @map("received_at")
+
+  @@map("provider_events")
+}
+
+model Refund {
+  id          String       @id @default(uuid())
+  orderId     String       @unique @map("order_id") // one refund per order, ever
+  order       PaymentOrder @relation(fields: [orderId], references: [id])
+  amountPaise Int          @map("amount_paise")
+  reason      String
+  providerRef String?      @map("provider_ref")
+  doneAt      DateTime?    @map("done_at")
+  createdAt   DateTime     @default(now()) @map("created_at")
+
+  @@map("refunds")
+}
+
+model Outbox {
+  id        String    @id
+  seq       BigInt    @unique @default(autoincrement())
+  type      String
+  payload   Json
+  traceId   String    @map("trace_id")
+  createdAt DateTime  @default(now()) @map("created_at")
+  sentAt    DateTime? @map("sent_at")
+
+  @@index([sentAt, seq])
+  @@map("outbox")
+}
+
+model ProcessedMessage {
+  messageId   String   @map("message_id")
+  consumer    String
+  processedAt DateTime @default(now()) @map("processed_at")
+
+  @@id([messageId, consumer])
+  @@map("processed_messages")
+}
