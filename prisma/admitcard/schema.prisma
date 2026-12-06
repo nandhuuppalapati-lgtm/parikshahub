@@ -1,0 +1,80 @@
+// Admit card service database: its own copies of candidate details and seats, plus the cards.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../../src/generated/admitcard"
+  moduleFormat = "cjs"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum CardStatus {
+  QUEUED // waiting for a worker
+  READY // PDF stored, downloadable, QR valid
+  SUPERSEDED // replaced by a newer version: invalid everywhere, including its QR code
+}
+
+// From application.confirmed.v1 / application.photo_updated.v1
+model Candidate {
+  applicationId String  @id @map("application_id")
+  userId        String  @unique @map("user_id")
+  name          String
+  photoKey      String? @map("photo_key")
+  photoVersion  Int     @map("photo_version")
+
+  @@map("candidates")
+}
+
+// From seat.allocated.v1
+model Seat {
+  applicationId String  @id @map("application_id")
+  centreCode    String  @map("centre_code")
+  centreName    String  @map("centre_name")
+  district      Int
+  shift         Int
+  seatNo        Int     @map("seat_no")
+  scribeSeatNo  Int?    @map("scribe_seat_no")
+
+  @@map("seats")
+}
+
+model AdmitCard {
+  id            String     @id @default(uuid())
+  applicationId String     @map("application_id")
+  version       Int
+  status        CardStatus @default(QUEUED)
+  reason        String // BULK | PHOTO_UPDATED | SEAT_CHANGED
+  verifyToken   String     @unique @map("verify_token") // random, printed in the QR code
+  pdfKey        String?    @map("pdf_key")
+  createdAt     DateTime   @default(now()) @map("created_at")
+  readyAt       DateTime?  @map("ready_at")
+
+  // A second partial unique index (one non-superseded card per candidate) is in the migration SQL.
+  @@unique([applicationId, version])
+  @@index([status])
+  @@map("admit_cards")
+}
+
+model Outbox {
+  id        String    @id
+  seq       BigInt    @unique @default(autoincrement())
+  type      String
+  payload   Json
+  traceId   String    @map("trace_id")
+  createdAt DateTime  @default(now()) @map("created_at")
+  sentAt    DateTime? @map("sent_at")
+
+  @@index([sentAt, seq])
+  @@map("outbox")
+}
+
+model ProcessedMessage {
+  messageId   String   @map("message_id")
+  consumer    String
+  processedAt DateTime @default(now()) @map("processed_at")
+
+  @@id([messageId, consumer])
+  @@map("processed_messages")
+}
