@@ -1,0 +1,225 @@
+# One command starts everything:  docker compose up --build
+# Scale any worker:                docker compose up -d --scale allocation-worker=3
+# Kill a component to see recovery: docker compose kill allocation-worker   (it restarts by itself)
+name: parikshahub
+
+x-app: &app
+  build: .
+  image: parikshahub-app
+  restart: unless-stopped
+  environment: &app-env
+    NODE_ENV: development # test controls on (seed data, simulators' fault switches); never in production
+    RABBIT_URL: amqp://ph:ph@rabbitmq:5672
+    REDIS_URL: redis://redis:6379
+    S3_ENDPOINT: http://objectstore:9000
+    APPLICATION_DATABASE_URL: postgres://ph:ph@postgres:5432/application
+    PAYMENT_DATABASE_URL: postgres://ph:ph@postgres:5432/payment
+    ALLOCATION_DATABASE_URL: postgres://ph:ph@postgres:5432/allocation
+    ADMITCARD_DATABASE_URL: postgres://ph:ph@postgres:5432/admitcard
+    SCORING_DATABASE_URL: postgres://ph:ph@postgres:5432/scoring
+    NOTIFICATION_DATABASE_URL: postgres://ph:ph@postgres:5432/notification
+    NOTIFICATION_URL: http://notification:3000
+    MESSAGING_SIM_URL: http://messaging-sim:3000
+    SMS_RECEIPT_TIMEOUT_MS: "10000" # demo: SMS without a receipt after 10 s -> WhatsApp (production: minutes)
+    SEND_CLAIM_TIMEOUT_MS: "15000"
+    DEPARTMENT_SIM_URL: http://department-sim:3000
+    DEPT_RETRY_BASE_MS: "1000" # demo: departments retried every few seconds (production: back-off up to 30 min, for days)
+    DEPT_RETRY_MAX_MS: "5000"
+    APPLICATION_URL: http://application:3000
+    PAYMENT_URL: http://payment:3000
+    ALLOCATION_URL: http://allocation:3000
+    ADMITCARD_URL: http://admitcard:3000
+    SCORING_URL: http://scoring:3000
+    RESULTS_URL: http://results:3000
+    GATEWAY_SIM_URL: http://payment-sim:3000
+    GATEWAY_SIM_PUBLIC_URL: ${GATEWAY_SIM_PUBLIC_URL:-http://localhost:4100}
+    PUBLIC_API_URL: http://gateway:3000 # how the payment simulator reaches our webhook
+    PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://localhost:8080} # what people see (QR codes on admit cards)
+    # Secrets: development defaults here; on a server they come from a .env file next to this one.
+    INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
+    JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret}
+    OTP_PEPPER: ${OTP_PEPPER:-dev-otp-pepper}
+    DEMO_STAFF_PASSWORD: ${DEMO_STAFF_PASSWORD:-Demo@12345}
+    PORT: "3000"
+  healthcheck:
+    test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    interval: 3s
+    timeout: 3s
+    retries: 40
+  depends_on: &infra
+    postgres: { condition: service_healthy }
+    rabbitmq: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    objectstore: { condition: service_started }
+
+x-worker: &worker
+  build: .
+  image: parikshahub-app
+  restart: unless-stopped
+  environment:
+    <<: *app-env
+
+services:
+  # ---------- public entry point ----------
+  gateway:
+    <<: *app
+    environment: { <<: *app-env, SERVICE_NAME: gateway }
+    command: ["node", "--import", "tsx", "src/gateway/main.ts"]
+    ports: ["8080:3000"]
+
+  # ---------- services (internal network only) ----------
+  application:
+    <<: *app
+    environment: { <<: *app-env, SERVICE_NAME: application }
+    command: ["sh", "-c", "npx prisma migrate deploy --config prisma/application.config.ts && exec node --import tsx src/services/application/main.ts"]
+
+  payment:
+    <<: *app
+    environment: { <<: *app-env, SERVICE_NAME: payment }
+    command: ["sh", "-c", "npx prisma migrate deploy --config prisma/payment.config.ts && exec node --import tsx src/services/payment/main.ts"]
+
+  allocation:
+    <<: *app
+    environment: { <<: *app-env, SERVICE_NAME: allocation }
+    command: ["sh", "-c", "npx prisma migrate deploy --config prisma/allocation.config.ts && exec node --import tsx src/services/allocation/main.ts"]
+
+  admitcard:
+    <<: *app
+    environment: { <<: *app-env, SERVICE_NAME: admitcard }
+    command: ["sh", "-c", "npx prisma migrate deploy --config prisma/admitcard.config.ts && exec node --import tsx src/services/admitcard/main.ts"]
+
+  scoring:
+    <<: *app
+    environment: { <<: *app-env, SERVICE_NAME: scoring }
+    command: ["sh", "-c", "npx prisma migrate deploy --config prisma/scoring.config.ts && exec node --import tsx src/services/scoring/main.ts"]
+
+  # Result lookups from a Redis read model: no database, scale it out for result day.
+  results:
+    <<: *app
+    environment: { <<: *app-env, SERVICE_NAME: results }
+    command: ["node", "--import", "tsx", "src/services/results/main.ts"]
+
+  notification:
+    <<: *app
+    environment: { <<: *app-env, SERVICE_NAME: notification }
+    command: ["sh", "-c", "npx prisma migrate deploy --config prisma/notification.config.ts && exec node --import tsx src/services/notification/main.ts"]
+
+  # ---------- workers ----------
+  notification-worker:
+    <<: *worker
+    environment: { <<: *app-env, SERVICE_NAME: notification-worker }
+    command: ["node", "--import", "tsx", "src/services/notification/worker.ts"]
+    depends_on:
+      notification: { condition: service_healthy }
+
+  scoring-worker:
+    <<: *worker
+    environment: { <<: *app-env, SERVICE_NAME: scoring-worker }
+    command: ["node", "--import", "tsx", "src/services/scoring/worker.ts"]
+    depends_on:
+      scoring: { condition: service_healthy }
+
+  admitcard-worker:
+    <<: *worker
+    environment: { <<: *app-env, SERVICE_NAME: admitcard-worker }
+    command: ["node", "--import", "tsx", "src/services/admitcard/worker.ts"]
+    depends_on:
+      admitcard: { condition: service_healthy }
+
+  allocation-worker:
+    <<: *worker
+    environment: { <<: *app-env, SERVICE_NAME: allocation-worker }
+    command: ["node", "--import", "tsx", "src/services/allocation/worker.ts"]
+    depends_on:
+      allocation: { condition: service_healthy } # its database is migrated by the allocation service
+
+  # ---------- simulators (stand-ins for third parties) ----------
+  payment-sim:
+    <<: *app
+    environment: { <<: *app-env, SERVICE_NAME: payment-sim }
+    command: ["node", "--import", "tsx", "src/simulators/paymentGateway/main.ts"]
+    ports: ["4100:3000"] # the candidate's browser opens the checkout page
+    depends_on: {}
+
+  messaging-sim: # SMS (100/s, 2% silent drops) and WhatsApp (late receipts) vendors
+    <<: *app
+    environment: { <<: *app-env, SERVICE_NAME: messaging-sim }
+    command: ["node", "--import", "tsx", "src/simulators/messaging/main.ts"]
+    depends_on: {}
+
+  department-sim: # the ~40 recruiting departments' servers (signed deliveries; can be "down")
+    <<: *app
+    environment: { <<: *app-env, SERVICE_NAME: department-sim }
+    command: ["node", "--import", "tsx", "src/simulators/departments/main.ts"]
+    depends_on: {}
+
+  # One-off tools on the internal network (not started by "up"):
+  #   docker compose run --rm tools node --import tsx src/scenarios/run.ts 1 2 4 7 10 --seed demo --size 2000
+  #   docker compose run --rm tools node --import tsx src/simulators/scanningHub/main.ts --limit 500
+  # The Docker socket lets the scenario runner kill and restart containers (fault injection).
+  # Test environments only.
+  tools:
+    <<: *worker
+    restart: "no"
+    profiles: ["tools"]
+    environment:
+      <<: *app-env
+      SERVICE_NAME: tools
+      GATEWAY_URL: http://gateway:3000
+      PAYMENT_SIM_URL: http://payment-sim:3000
+      RABBIT_MGMT_URL: http://ph:ph@rabbitmq:15672
+      MESSAGING_SIM_URL: http://messaging-sim:3000
+      DEPARTMENT_SIM_URL: http://department-sim:3000
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: ["node", "--import", "tsx", "src/scenarios/run.ts"]
+    depends_on:
+      gateway: { condition: service_healthy }
+
+  # ---------- infrastructure ----------
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ph
+      POSTGRES_PASSWORD: ph
+      POSTGRES_DB: ph
+    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ph"]
+      interval: 3s
+      retries: 30
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ph # the built-in guest user only works from localhost
+      RABBITMQ_DEFAULT_PASS: ph
+    ports: ["5672:5672", "15672:15672"] # 15672 = management UI
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      retries: 30
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      retries: 30
+
+  # S3-compatible object store (MinIO no longer publishes free images; RustFS speaks the same S3 API)
+  objectstore:
+    image: rustfs/rustfs:latest
+    environment:
+      RUSTFS_ACCESS_KEY: ph-access
+      RUSTFS_SECRET_KEY: ph-secret-key
+    ports: ["9000:9000", "9001:9001"] # 9001 = web console
+    volumes: [objdata:/data]
+
+volumes:
+  pgdata:
+  objdata:
